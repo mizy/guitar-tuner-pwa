@@ -10,6 +10,8 @@ import {
 } from './tunings'
 import { createHeadstockSvg, updateHeadstockSvg, type PegHint } from './headstock'
 import { MicTuner, type MicReading } from './audio/micTuner'
+import { StringDetector, nearestString } from './stringDetector'
+import { NeedleSpring, centsToNeedleAngle } from './needlePhysics'
 
 const STORAGE_PRESET = 'guitar-tuner:preset'
 const STORAGE_STRING = 'guitar-tuner:string'
@@ -44,6 +46,15 @@ let smoothedCents: number[] = []
 let inTuneStart: number | null = null
 let tunedLatched = false
 let lastDetectionAt = 0
+let lastRms = 0
+
+const stringDetector = new StringDetector(selectedString)
+const needleSpring = new NeedleSpring()
+let needleFrame: number | null = null
+let needleLastTime = 0
+let needleTargetAngle = 0
+let needleEnergy = 0
+let needlePulseTimer: number | null = null
 
 let refContext: AudioContext | null = null
 let refGain: GainNode | null = null
@@ -134,8 +145,8 @@ app.innerHTML = `
         <span class="legend-item legend-item--good"><b class="legend-symbol">✓</b>准了 · 绿区</span>
       </div>
       <ol class="help-steps">
-        <li>点琴头弦钮选弦；点琴弦会选中并试听这根弦的标准音高。</li>
-        <li>拨空弦：左手不按任何品格，只拨这一根。</li>
+        <li>拨空弦：左手不按任何品格，调音器会自动认出手上正在拨的是哪根弦；也可以点琴头弦钮手动选弦，点琴弦会试听标准音高。</li>
+        <li>一次只拨一根弦，等指针动起来再看数字。</li>
         <li>看指针：偏左（♭）把对应弦钮拧紧；偏右（♯）放松一点，再慢慢拧回来。</li>
         <li>指针进中间绿区（±5 音分）就准了；六根调完再从 6 弦到 1 弦过一遍。</li>
       </ol>
@@ -252,8 +263,10 @@ function createGauge(): void {
     <text class="gauge-symbol gauge-symbol--flat" x="20" y="182" text-anchor="start">♭</text>
     <text class="gauge-symbol gauge-symbol--sharp" x="300" y="182" text-anchor="end">♯</text>
     <g class="gauge-needle" transform="rotate(0 ${cx} ${cy})">
-      <line x1="${cx}" y1="${cy}" x2="${cx}" y2="${cy - 94}" />
-      <circle cx="${cx}" cy="${cy - 94}" r="3.4" />
+      <line class="gauge-needle-tail" x1="${cx}" y1="${cy}" x2="${cx}" y2="${cy + 17}" />
+      <line class="gauge-needle-arm" x1="${cx}" y1="${cy}" x2="${cx}" y2="${cy - 94}" />
+      <line class="gauge-needle-shine" x1="${cx - 1.3}" y1="${cy - 8}" x2="${cx - 1.1}" y2="${cy - 82}" />
+      <circle class="gauge-needle-tip" cx="${cx}" cy="${cy - 94}" r="3.4" />
     </g>
     <circle class="gauge-hub" cx="${cx}" cy="${cy}" r="9.5" />
     <circle class="gauge-hub-dot" cx="${cx}" cy="${cy}" r="3.6" />
@@ -267,14 +280,49 @@ function formatCentsNumber(cents: number): string {
 }
 
 function nearestStringInfo(frequency: number) {
-  let best: { number: StringNumber; cents: number; note: string } | null = null
-  for (const spec of currentPreset().strings) {
-    const cents = centsFromTarget(frequency, midiToFrequency(spec.midi, a4))
-    if (!best || Math.abs(cents) < Math.abs(best.cents)) {
-      best = { number: spec.string, cents, note: midiToNoteName(spec.midi) }
-    }
+  const match = nearestString(frequency, currentPreset().strings, a4)
+  if (!match) return null
+  const spec = currentPreset().strings.find((item) => item.string === match.number)
+  return { number: match.number, cents: match.cents, note: spec ? midiToNoteName(spec.midi) : '' }
+}
+
+function pulseTargetNote(): void {
+  targetNoteEl.classList.remove('is-switching')
+  void targetNoteEl.offsetWidth
+  targetNoteEl.classList.add('is-switching')
+  if (needlePulseTimer !== null) window.clearTimeout(needlePulseTimer)
+  needlePulseTimer = window.setTimeout(() => {
+    targetNoteEl.classList.remove('is-switching')
+    needlePulseTimer = null
+  }, 520)
+}
+
+function applyNeedleAngle(angle: number): void {
+  const needle = gauge.querySelector<SVGGElement>('.gauge-needle')
+  needle?.setAttribute('transform', `rotate(${angle.toFixed(2)} 160 164)`)
+}
+
+function startNeedleLoop(): void {
+  if (needleFrame !== null) return
+  needleLastTime = performance.now()
+  const tick = (now: number) => {
+    needleFrame = null
+    if (!micActive) return
+    const dt = (now - needleLastTime) / 1000
+    needleLastTime = now
+    applyNeedleAngle(needleSpring.step(needleTargetAngle, dt, needleEnergy))
+    needleFrame = window.requestAnimationFrame(tick)
   }
-  return best
+  needleFrame = window.requestAnimationFrame(tick)
+}
+
+function stopNeedleLoop(): void {
+  if (needleFrame !== null) {
+    window.cancelAnimationFrame(needleFrame)
+    needleFrame = null
+  }
+  needleSpring.reset(0)
+  applyNeedleAngle(0)
 }
 
 function resetLiveState(): void {
@@ -283,6 +331,7 @@ function resetLiveState(): void {
   inTuneStart = null
   tunedLatched = false
   lastDetectionAt = 0
+  lastRms = 0
   renderLive()
 }
 
@@ -291,12 +340,27 @@ function handleReading(reading: MicReading | null): void {
   if (refPlaying !== null) return
   if (!reading || reading.confidence < 0.5) return
 
+  const now = performance.now()
+  const wasSilent = display === null || now - lastDetectionAt > 260
+  const detection = stringDetector.observe(reading.frequency, currentPreset().strings, a4)
+  if (!detection) return
+
+  if (detection.changed) {
+    selectedString = detection.number
+    writeStorage(STORAGE_STRING, String(selectedString))
+    smoothedCents = []
+    inTuneStart = null
+    tunedLatched = false
+    lastDetectionAt = 0
+    renderTargetInfo()
+    pulseTargetNote()
+  }
+
   const cents = centsFromTarget(reading.frequency, targetFrequency())
   smoothedCents.push(cents)
   if (smoothedCents.length > 5) smoothedCents.shift()
   const smoothCents = median(smoothedCents)
 
-  const now = performance.now()
   let tuned = false
   if (Math.abs(smoothCents) <= 5) {
     if (inTuneStart === null) inTuneStart = now
@@ -312,6 +376,13 @@ function handleReading(reading: MicReading | null): void {
     }
   }
   tunedLatched = tuned
+
+  if (wasSilent || reading.rms > lastRms * 2.1 + 0.004) {
+    const targetAngle = centsToNeedleAngle(smoothCents)
+    const impulse = Math.max(-170, Math.min(170, (targetAngle - needleSpring.angle) * 1.9))
+    needleSpring.kick(impulse)
+  }
+  lastRms = reading.rms
 
   display = {
     frequency: reading.frequency,
@@ -371,10 +442,13 @@ function renderLive(): void {
   }
 
   meterCard.dataset.state = gaugeState
-  const needle = gauge.querySelector<SVGGElement>('.gauge-needle')
-  if (needle) {
-    const angle = hasReading ? (Math.max(-50, Math.min(50, cents)) / 50) * 60 : 0
-    needle.setAttribute('transform', `rotate(${angle.toFixed(2)} 160 164)`)
+  if (micActive) {
+    needleTargetAngle = hasReading ? centsToNeedleAngle(cents) : 0
+    needleEnergy = hasReading && display ? Math.min(1, Math.max(0.12, display.rms * 11)) : 0
+  } else {
+    needleTargetAngle = 0
+    needleEnergy = 0
+    applyNeedleAngle(0)
   }
 
   centsValue.textContent = hasReading ? formatCentsNumber(cents) : '--'
@@ -534,12 +608,15 @@ async function startMic(): Promise<void> {
     inTuneStart = null
     tunedLatched = false
     lastDetectionAt = 0
+    lastRms = 0
+    startNeedleLoop()
     renderLive()
   } catch (error) {
     tuner.stop()
     micStarting = false
     micActive = false
     micError = describeMicError(error)
+    stopNeedleLoop()
     renderLive()
   }
 }
@@ -553,6 +630,8 @@ function stopMic(): void {
   inTuneStart = null
   tunedLatched = false
   lastDetectionAt = 0
+  lastRms = 0
+  stopNeedleLoop()
   renderLive()
 }
 
@@ -560,6 +639,7 @@ function setSelectedString(value: StringNumber): void {
   if (value === selectedString) return
   if (refPlaying !== null) haltReferenceTone()
   selectedString = value
+  stringDetector.reset(value)
   writeStorage(STORAGE_STRING, String(value))
   renderTargetInfo()
   resetLiveState()
@@ -596,6 +676,7 @@ tuningSelect.addEventListener('change', () => {
   presetId = tuningSelect.value
   writeStorage(STORAGE_PRESET, presetId)
   haltReferenceTone()
+  stringDetector.reset(selectedString)
   renderTargetInfo()
   resetLiveState()
 })
@@ -604,6 +685,7 @@ a4Select.addEventListener('change', () => {
   a4 = Number(a4Select.value) || 440
   writeStorage(STORAGE_A4, String(a4))
   haltReferenceTone()
+  stringDetector.reset(selectedString)
   renderTargetInfo()
   resetLiveState()
 })

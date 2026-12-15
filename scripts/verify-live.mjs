@@ -91,7 +91,7 @@ function startStaticServer() {
   })
 }
 
-async function runCase({ browser, url, name, viewport, stringNumber, expectState }) {
+async function runCase({ browser, url, name, viewport, stringNumber, expectState, skipPegSelect = false }) {
   const context = await browser.newContext({ viewport })
   await context.grantPermissions(['microphone'], { origin: url })
   const page = await context.newPage()
@@ -102,7 +102,9 @@ async function runCase({ browser, url, name, viewport, stringNumber, expectState
   page.on('pageerror', (error) => consoleErrors.push(String(error)))
 
   await page.goto(url, { waitUntil: 'load' })
-  await page.locator(`.hs-peg-group[data-string="${stringNumber}"] .hs-bushing`).click()
+  if (!skipPegSelect) {
+    await page.locator(`.hs-peg-group[data-string="${stringNumber}"] .hs-bushing`).click()
+  }
   await page.click('#mic-toggle')
 
   const collect = () =>
@@ -121,6 +123,10 @@ async function runCase({ browser, url, name, viewport, stringNumber, expectState
         document.querySelector('#mic-message')?.hidden === false
           ? document.querySelector('#mic-message')?.textContent
           : null,
+      selectedString: document
+        .querySelector(".hs-string-group.is-selected")
+        ?.getAttribute("data-string"),
+      targetSub: document.querySelector("#target-sub")?.textContent?.trim(),
     }))
 
   try {
@@ -158,7 +164,7 @@ async function runCase({ browser, url, name, viewport, stringNumber, expectState
   await page.screenshot({ path: join(outDir, `${name}.png`), fullPage: true })
   await context.close()
 
-  return { name, stringNumber, expectState, snapshot, consoleErrors }
+  return { name, stringNumber, expectState, skipPegSelect, snapshot, consoleErrors }
 }
 
 const results = []
@@ -182,6 +188,8 @@ try {
       wav: flatTone,
       viewport: { width: 390, height: 844 },
       stringNumber: 5,
+      // 不预先选弦：默认停在 6 弦，靠自动认弦切到正在响的 5 弦 A2。
+      skipPegSelect: true,
       expectState: 'flat',
     },
   ]) {
@@ -202,6 +210,7 @@ try {
         viewport: scenario.viewport,
         stringNumber: scenario.stringNumber,
         expectState: scenario.expectState,
+        skipPegSelect: scenario.skipPegSelect ?? false,
       })
       results.push(result)
     } finally {
@@ -227,8 +236,16 @@ for (const result of results) {
     if (!(snapshot.hintText ?? '').includes('拧紧')) problems.push(`hintText=${snapshot.hintText}`)
     if (!(snapshot.status ?? '').includes('偏低')) problems.push(`status=${snapshot.status}`)
     if (!(snapshot.cents ?? '').includes('−25')) problems.push(`cents=${snapshot.cents}`)
+    const needleAngle = Number(/rotate\((-?[\d.]+)/.exec(snapshot.needle ?? '')?.[1])
+    if (!Number.isFinite(needleAngle) || needleAngle > -15)
+      problems.push(`needle should swing left, got ${snapshot.needle}`)
   }
   if (!snapshot.note) problems.push('missing target note')
+  if (result.skipPegSelect) {
+    if (snapshot.note !== 'A2') problems.push(`auto-detect note=${snapshot.note}`)
+    if (snapshot.selectedString !== '5') problems.push(`auto-detect string=${snapshot.selectedString}`)
+    if (!(snapshot.targetSub ?? '').includes('5 弦')) problems.push(`targetSub=${snapshot.targetSub}`)
+  }
   if (snapshot.micError) problems.push(`micError=${snapshot.micError}`)
   if (result.consoleErrors.length > 0) problems.push(`consoleErrors=${result.consoleErrors.join(' | ')}`)
   const ok = problems.length === 0

@@ -318,6 +318,8 @@ button {
 
 .gauge-needle {
   transition: opacity 0.2s ease;
+  will-change: transform;
+  filter: drop-shadow(0 2px 3px rgba(86, 52, 22, 0.28));
 }
 
 .gauge-needle line {
@@ -326,9 +328,30 @@ button {
   stroke-linecap: round;
 }
 
+.gauge-needle .gauge-needle-tail {
+  stroke-width: 2.4;
+  opacity: 0.5;
+}
+
+.gauge-needle .gauge-needle-shine {
+  stroke: rgba(255, 232, 194, 0.72);
+  stroke-width: 1.1;
+  stroke-linecap: round;
+  opacity: 0.72;
+}
+
 .gauge-needle circle {
   fill: var(--brass-bright);
   filter: drop-shadow(0 1px 2px rgba(86, 52, 22, 0.35));
+}
+
+.gauge-good-zone {
+  transition: filter 0.2s ease, opacity 0.2s ease;
+}
+
+.meter-card[data-state='tuned'] .gauge-good-zone {
+  filter: drop-shadow(0 0 6px rgba(79, 148, 105, 0.6));
+  opacity: 1;
 }
 
 .gauge-hub {
@@ -349,8 +372,31 @@ button {
   stroke: var(--good);
 }
 
+.meter-card[data-state='tuned'] .gauge-needle .gauge-needle-shine {
+  stroke: rgba(218, 250, 225, 0.7);
+}
+
 .meter-card[data-state='tuned'] .gauge-needle circle {
   fill: var(--good);
+}
+
+.target-note.is-switching {
+  animation: target-switch 0.5s cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+@keyframes target-switch {
+  0% {
+    opacity: 0.35;
+    transform: translateY(5px) scale(0.94);
+  }
+  55% {
+    opacity: 1;
+    transform: translateY(-2px) scale(1.04);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
 }
 
 .meter-card[data-state='tuned'] .gauge-hub-dot {
